@@ -1,8 +1,10 @@
 import os
 import time
+import threading
 import requests
 from datetime import datetime
 import pytz
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
 # دریافت متغیرها از بخش تنظیمات سرور
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -19,25 +21,24 @@ def format_number(val):
         n = int(float(val))
         return f"{n:,}"
     except (ValueError, TypeError):
-        return "—"
+        return "-"
 
 def get_jalali_date():
     tehran_tz = pytz.timezone("Asia/Tehran")
     now = datetime.now(tehran_tz)
     
-    g_y = now.year
-    g_m = now.month
-    g_d = now.day
+    # تبدیل به تاریخ شمسی
+    d = now.day
+    m = now.month
+    y = now.year
 
     g_days_in_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    j_days_in_month = [31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 29]
-
-    if (g_y % 4 == 0 and g_y % 100 != 0) or (g_y % 400 == 0):
+    if (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0):
         g_days_in_month[1] = 29
 
-    gy = g_y - 1600
-    gm = g_m - 1
-    gd = g_d - 1
+    gy = y - 1600
+    gm = m - 1
+    gd = d - 1
 
     g_day_no = 365 * gy + (gy + 3) // 4 - (gy + 99) // 100 + (gy + 399) // 400
     for i in range(gm):
@@ -55,99 +56,117 @@ def get_jalali_date():
         jy += (j_day_no - 1) // 365
         j_day_no = (j_day_no - 1) % 365
 
-    for i in range(11):
-        if j_day_no < j_days_in_month[i]:
+    j_months = [31] * 6 + [30] * 5 + [29]
+    jm = 0
+    for i, days in enumerate(j_months):
+        if j_day_no < days:
             jm = i + 1
             jd = j_day_no + 1
             break
-    else:
-        jm = 12
-        jd = j_day_no + 1
+        j_day_no -= days
 
-    weekdays = [
-        "دوشنبه", "سه‌شنبه", "چهارشنبه",
-        "پنج‌شنبه", "جمعه", "شنبه", "یک‌شنبه"
+    persian_months = [
+        "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+        "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"
     ]
-    weekday_fa = weekdays[now.weekday()]
+    
+    weekdays = [
+        "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه", "شنبه", "یک‌شنبه"
+    ]
+    weekday_name = weekdays[now.weekday()]
+    
+    date_str = f"{weekday_name} {jd} {persian_months[jm - 1]} {jy}"
     time_str = now.strftime("%H:%M")
-    date_str = f"{jy:04d}/{jm:02d}/{jd:02d}"
+    return date_str, time_str
 
-    return weekday_fa, date_str, time_str
-
-def fetch_data():
+def fetch_and_post():
     try:
-        res = requests.get("https://api.nerkh.io/v2/prices", headers=HEADERS, timeout=15)
-        if res.status_code == 200:
-            return res.json().get("data", {})
-        print(f"Error fetching data: {res.status_code}")
+        url = "https://api.nerkh.io/v2/items"
+        res = requests.get(url, headers=HEADERS, timeout=15)
+        if res.status_code != 200:
+            print("خطا در دریافت نرخ:", res.text)
+            return
+
+        data = res.json()
+        items = {}
+        for entry in data.get("data", []):
+            code = entry.get("item", {}).get("slug")
+            price = entry.get("price")
+            if code and price is not None:
+                items[code] = price
+
+        date_str, time_str = get_jalali_date()
+
+        # استخراج نرخ‌ها
+        geram18 = format_number(items.get("geram18"))
+        mesghal = format_number(items.get("mesghal"))
+        emami = format_number(items.get("sekkeh_emami"))
+        bahar = format_number(items.get("sekkeh_bahar"))
+        nim = format_number(items.get("sekkeh_nim"))
+        rob = format_number(items.get("sekkeh_rob"))
+        gerami = format_number(items.get("sekkeh_gerami"))
+        usd = format_number(items.get("usd"))
+        eur = format_number(items.get("eur"))
+        ons = format_number(items.get("ons"))
+
+        # متن پیام نهایی بدون عیار ۲۱ و ۲۲
+        message = (
+            f"⚜️ **آزمایشگاه عیارسنجی و ری‌گیری قاسمی** ⚜️\n"
+            f"📅 {date_str} | ساعت: {time_str}\n\n"
+            f"🔸 **طلا**\n"
+            f"▫️ یک گرم طلای ۱۸ عیار: {geram18} تومان\n"
+            f"▫️ یک مثقال طلا: {mesghal} تومان\n"
+            f"▫️ انس طلا: {ons} دلار\n\n"
+            f"🪙 **سکه**\n"
+            f"▫️ سکه امامی: {emami} تومان\n"
+            f"▫️ سکه بهار آزادی: {bahar} تومان\n"
+            f"▫️ نیم سکه: {nim} تومان\n"
+            f"▫️ ربع سکه: {rob} تومان\n"
+            f"▫️ سکه گرمی: {gerami} تومان\n\n"
+            f"💵 **ارز**\n"
+            f"▫️ دلار: {usd} تومان\n"
+            f"▫️ یورو: {eur} تومان\n\n"
+            f"📍 **شعب:**\n"
+            f"تهران: بازار زرگرها، مجتمع ترنج، ط اول، پلاک ۴۹\n"
+            f"ساری: بازار نرگسیه، پاساژ علمدار، ط دوم، پلاک ۲۱۱\n"
+            f"☎️ 011-44434146 | 09122194709\n"
+            f"🆔 @Ghasemi_gold_assay"
+        )
+
+        send_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        payload = {
+            "chat_id": CHANNEL_ID,
+            "text": message,
+            "parse_mode": "Markdown"
+        }
+        r = requests.post(send_url, json=payload, timeout=15)
+        print("ارسال به تلگرام:", r.status_code)
+
     except Exception as e:
-        print(f"Exception fetching data: {e}")
-    return {}
+        print("خطای اجرای ربات:", e)
 
-def send_telegram_message(text):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": CHANNEL_ID,
-        "text": text,
-        "parse_mode": "HTML"
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=15)
-        return r.status_code == 200
-    except Exception as e:
-        print(f"Error sending message: {e}")
-        return False
+def bot_loop():
+    while True:
+        fetch_and_post()
+        time.sleep(1800)  # هر ۳۰ دقیقه یکبار
 
-def job():
-    data = fetch_data()
-    if not data:
-        print("No data received.")
-        return
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write("Ghasemi Bot is running perfectly!".encode("utf-8"))
 
-    weekday_fa, date_str, time_str = get_jalali_date()
-
-    geram18 = format_number(data.get("geram18", {}).get("current"))
-    mesghal = format_number(data.get("mesghal", {}).get("current"))
-    gold_ounce = format_number(data.get("gold_ounce", {}).get("current"))
-    sekke = format_number(data.get("sekke", {}).get("current"))
-    nim = format_number(data.get("nim", {}).get("current"))
-    rob = format_number(data.get("rob", {}).get("current"))
-    gerami = format_number(data.get("gerami", {}).get("current"))
-    usd = format_number(data.get("usd_buy", {}).get("current") or data.get("usd", {}).get("current"))
-
-    msg = f"""🔬 <b>آزمایشگاه عیارسنجی و ری‌گیری قاسمی</b>
-(شعبه تهران و مازندران - ساری)
-
-📅 <b>{weekday_fa} {date_str}</b> | ⏰ ساعت: <b>{time_str}</b>
-
-⚜️ <b>مظنه و طلا:</b>
-🔸 آبشده (مثقال): <b>{mesghal}</b> تومان
-🔸 طلای ۱۸ عیار: <b>{geram18}</b> تومان
-🔸 انس جهانی طلا: <b>{gold_ounce}</b> دلار
-
-🪙 <b>مسکوکات:</b>
-🔹 سکه امامی: <b>{sekke}</b> تومان
-🔹 نیم سکه: <b>{nim}</b> تومان
-🔹 ربع سکه: <b>{rob}</b> تومان
-🔹 سکه گرمی: <b>{gerami}</b> تومان
-
-💵 <b>ارز:</b>
-▫️ دلار آزاد: <b>{usd}</b> تومان
-
-──────────────────
-📍 <b>شعبه تهران:</b> بازار بزرگ، پاساژ تندیس
-📍 <b>شعبه ساری:</b> خیابان ۱۸ دی، مجتمع میلاد
-📞 011-44434146 | 09122194709
-🆔 @Ghasemi_gold_assay"""
-
-    success = send_telegram_message(msg)
-    if success:
-        print(f"Message sent at {time_str}")
-    else:
-        print(f"Failed to send at {time_str}")
+    def log_message(self, format, *args):
+        return  # خاموش کردن لاگ اضافه وب‌سرور
 
 if __name__ == "__main__":
-    print("Ghasemi Bot Service Started...")
-    while True:
-        job()
-        time.sleep(1800)  # هر ۳۰ دقیقه یکبار (۱۸۰۰ ثانیه)
+    # اجرای حلقه ارسال تلگرام در پس‌زمینه
+    t = threading.Thread(target=bot_loop, daemon=True)
+    t.start()
+
+    # وب‌سرور سبک فقط برای باز کردن پورت رندر و جلوگیری از خطای پورت
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    print(f"Server started on port {port}")
+    server.serve_forever()
